@@ -45,7 +45,7 @@ bien_so_ai/
 - **Nền tảng**: Kaggle Notebooks (GPU), do huấn luyện cục bộ trên Windows gặp lỗi stream CUDA/cuDNN.
 - **Dataset**: `vn-plate-yolov8` (~2,112 ảnh train, 200 ảnh valid, 101 ảnh test, định dạng YOLOv8, nhãn `plate`).
 - **Cấu hình huấn luyện**: `yolov8n.pt`, `imgsz=640`, `batch=16`, `epochs=50` (Ultralytics `8.4.26`, optimizer `AdamW`, bản quyền AGPL-3.0).
-- **Kết quả & biểu đồ**: Lưu tại `docs/train_results/` (`results.csv`, `results.svg`, `confusion_matrix.svg`, `BoxPR_curve.svg`, `val_batch0_pred.jpg`; cùng các tệp đối chiếu như `BoxR_curve.svg`, `confusion_matrix_normalized.svg`, `labels.jpg` nếu có).
+- **Kết quả & biểu đồ**: Lưu tại `docs/train_results/` (`results.csv`, `results.svg`, `confusion_matrix.svg`, `BoxPR_curve.svg`, `val_batch0_pred.jpg`; cùng các tệp đối chiếu như `BoxR_curve.svg`, `confusion_matrix_normalized.svg`, `labels.jpg` ).
 
 ## Cài đặt và chạy
 ```bash
