@@ -5,11 +5,14 @@ import re
 import sqlite3
 import threading
 import time
-import tkinter as tk
 import uuid
 from pathlib import Path
-from tkinter import filedialog, messagebox
 
+try:
+    import tkinter as tk
+    from tkinter import filedialog, messagebox
+except ImportError:
+    tk = filedialog = messagebox = None
 import cv2
 import numpy as np
 from PIL import Image, ImageTk
