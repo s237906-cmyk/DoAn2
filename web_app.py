@@ -1,6 +1,8 @@
-﻿import base64
+import base64
+import html
 import os
 import re
+import shutil
 import sqlite3
 import time
 import uuid
@@ -19,20 +21,38 @@ CROPS_DIR.mkdir(parents=True, exist_ok=True)
 DB_PATH = DATA_DIR / "history_web.db"
 
 DEMO_MODE = os.getenv("DEMO_MODE", "0") == "1"
-TESS_EXE = Path(r"C:\Program Files\Tesseract-OCR\tesseract.exe")
 
+# ---------------- OCR engines (RapidOCR -> Tesseract fallback) ----------------
+rapid_ocr = None
 try:
-    import pytesseract
-    if TESS_EXE.exists():
-        pytesseract.pytesseract.tesseract_cmd = str(TESS_EXE)
+    from rapidocr_onnxruntime import RapidOCR
+
+    rapid_ocr = RapidOCR()
+except Exception:
+    rapid_ocr = None
+
+pytesseract = None
+try:
+    import pytesseract as _tess
+
+    cmd = (
+        os.getenv("TESSERACT_CMD")
+        or shutil.which("tesseract")
+        or r"C:\Program Files\Tesseract-OCR\tesseract.exe"
+    )
+    if Path(cmd).exists() or shutil.which(cmd):
+        _tess.pytesseract.tesseract_cmd = cmd
+    pytesseract = _tess
 except Exception:
     pytesseract = None
 
+# ---------------- YOLO models ----------------
 veh_model = None
 plate_model = None
 if not DEMO_MODE:
     try:
         from ultralytics import YOLO
+
         veh_weight = BASE_DIR / "yolov8n.pt"
         veh_model = YOLO(str(veh_weight) if veh_weight.exists() else "yolov8n.pt")
         p_path = BASE_DIR / "models" / "plate_best.pt"
@@ -43,10 +63,37 @@ if not DEMO_MODE:
         plate_model = None
 
 VN_PLATE_RE = re.compile(r"^(?:\d{2}[A-Z]{1,2}\d{4,5}|\d{2}[A-Z]\d{3}\.\d{2})$")
+PROV_FIX = {"O": "0", "Q": "0", "I": "1", "L": "1", "Z": "2", "S": "5"}
+TAIL_FIX = {
+    "O": "0",
+    "Q": "0",
+    "D": "0",
+    "C": "0",
+    "I": "1",
+    "L": "1",
+    "Z": "2",
+    "S": "5",
+    "B": "8",
+    "G": "6",
+}
+AD_KEYWORDS = (
+    "EPGO",
+    "BIENSO",
+    "XEMAY",
+    "NGUYENDECAL",
+    "ZALO",
+    "FACEBOOK",
+    "HTTP",
+    "WWW",
+    "COM",
+    "HOTLINE",
+)
 VEH_NAMES = {2: "Ô tô", 3: "Xe máy", 5: "Xe khách", 7: "Xe tải"}
 
 
 def init_db() -> None:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    CROPS_DIR.mkdir(parents=True, exist_ok=True)
     with sqlite3.connect(DB_PATH) as con:
         con.execute(
             """
@@ -63,43 +110,144 @@ def init_db() -> None:
         )
 
 
+def clean_alnum(raw: str) -> str:
+    return re.sub(r"[^A-Z0-9]", "", (raw or "").upper())
+
+
+def is_ad_text(raw: str) -> bool:
+    s = clean_alnum(raw)
+    return (not s) or any(k in s for k in AD_KEYWORDS)
+
+
 def normalize_plate(raw: str) -> str:
-    s = re.sub(r"[^A-Z0-9.]", "", raw.upper())
-    return s.replace("O", "0").replace("Q", "0")
+    s = clean_alnum(raw)
+    if len(s) < 6 or is_ad_text(s):
+        return ""
+    prov = "".join(PROV_FIX.get(c, c) for c in s[:2])
+    if not (prov.isdigit() and 10 <= int(prov) <= 99):
+        return ""
+    rest = s[2:]
+    m = re.fullmatch(r"([A-Z]{1,2}[0-9]?)([A-Z0-9]{4,5})", rest)
+    if not m:
+        return ""
+    series, tail_raw = m.groups()
+    tail = "".join(TAIL_FIX.get(c, c) for c in tail_raw)
+    if not tail.isdigit():
+        return ""
+    cand = f"{prov}{series}{tail}"
+    return cand if VN_PLATE_RE.match(cand) else ""
+
+
+def _pad_plate(img: np.ndarray) -> np.ndarray:
+    h, w = img.shape[:2]
+    border = np.concatenate([img[0], img[-1], img[:, 0], img[:, -1]]).reshape(-1, img.shape[2])
+    color = tuple(int(c) for c in np.median(border, axis=0))
+    p = max(8, int(0.12 * min(h, w)))
+    return cv2.copyMakeBorder(img, p, p, p, p, cv2.BORDER_CONSTANT, value=color)
+
+
+def _rapid_lines(img: np.ndarray) -> list[tuple[str, float]]:
+    if rapid_ocr is None or img is None or img.size == 0:
+        return []
+    try:
+        res, _ = rapid_ocr(img)
+    except Exception:
+        return []
+    if not res:
+        return []
+    items = []
+    for it in res:
+        score = float(it[2]) if len(it) > 2 else 0.7
+        txt = clean_alnum(it[1])
+        if score < 0.5 or not txt or is_ad_text(txt):
+            continue
+        ys = [p[1] for p in it[0]]
+        xs = [p[0] for p in it[0]]
+        items.append((sum(ys) / 2.0, min(xs), txt, score))
+    if not items:
+        return []
+    items.sort(key=lambda x: (x[0], x[1]))
+    rows = []
+    for cy, cx, txt, sc in items:
+        if rows and abs(cy - rows[-1][0]) < 18:
+            rows[-1][1].append((cx, txt, sc))
+        else:
+            rows.append([cy, [(cx, txt, sc)]])
+    out = []
+    for _, grp in rows:
+        grp.sort(key=lambda x: x[0])
+        out.append(("".join(x[1] for x in grp), sum(x[2] for x in grp) / len(grp) * 100.0))
+    return out
+
+
+def _tess_text(img: np.ndarray, psm: int = 7) -> tuple[str, float]:
+    if pytesseract is None or img is None or img.size == 0:
+        return "", 0.0
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
+    gray = cv2.resize(gray, None, fx=2.2, fy=2.2, interpolation=cv2.INTER_CUBIC)
+    try:
+        data = pytesseract.image_to_data(
+            gray,
+            config=f"--psm {psm} -c tessedit_char_whitelist=ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-",
+            output_type=pytesseract.Output.DICT,
+        )
+        words = [
+            w for w, c in zip(data["text"], data["conf"])
+            if str(c) not in ("-1", "") and w.strip()
+        ]
+        confs = [float(c) for c in data["conf"] if str(c) not in ("-1", "")]
+        if not words:
+            return "", 0.0
+        return "".join(words), round(sum(confs) / max(len(confs), 1), 1)
+    except Exception:
+        return "", 0.0
 
 
 def ocr_plate(crop: np.ndarray) -> tuple[str, float]:
-    if crop.size == 0 or pytesseract is None:
+    if crop is None or crop.size == 0:
         return "", 0.0
-    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
-    gray = cv2.resize(gray, None, fx=2.2, fy=2.2, interpolation=cv2.INTER_CUBIC)
-    candidates = [
-        gray,
-        cv2.bitwise_not(gray),
-        cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)[1],
-    ]
-    best_text, best_conf = "", 0.0
-    for img in candidates:
-        try:
-            data = pytesseract.image_to_data(
-                img,
-                config="--psm 7 -c tessedit_char_whitelist=ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-",
-                output_type=pytesseract.Output.DICT,
-            )
-            words = [
-                w for w, c in zip(data["text"], data["conf"])
-                if str(c) not in ("-1", "") and w.strip()
-            ]
-            if not words:
-                continue
-            text = normalize_plate("".join(words))
-            confs = [float(c) for c in data["conf"] if str(c) not in ("-1", "")]
-            conf = round(sum(confs) / max(len(confs), 1), 1)
-            if VN_PLATE_RE.match(text) and conf > best_conf:
-                best_text, best_conf = text, min(conf, 99.5)
-        except Exception:
-            continue
-    return best_text, best_conf
+
+    variants = [crop, _pad_plate(crop)]
+    for im in variants:
+        lines = _rapid_lines(im)
+        if lines:
+            merged = "".join(t for t, _ in lines)
+            p = normalize_plate(merged)
+            if p:
+                return p, round(min(99.5, sum(s for _, s in lines) / len(lines)), 1)
+            for t, s in lines:
+                p = normalize_plate(t)
+                if p:
+                    return p, round(min(99.5, s), 1)
+
+        for psm in (7, 6):
+            txt, conf = _tess_text(im, psm=psm)
+            p = normalize_plate(txt)
+            if p:
+                return p, min(99.5, conf)
+
+    # Fallback biển 2 dòng: cắt nửa trên + nửa dưới
+    h, w = crop.shape[:2]
+    if h >= 24 and w >= 24:
+        top = crop[: int(h * 0.52), :]
+        bot = crop[int(h * 0.45) :, :]
+        t1, c1 = ocr_plate_line_only(top)
+        t2, c2 = ocr_plate_line_only(bot)
+        merged = normalize_plate(t1 + t2)
+        if merged:
+            conf = round((c1 + c2) / 2.0, 1) if (c1 or c2) else 70.0
+            return merged, min(conf, 99.0)
+
+    return "", 0.0
+
+
+def ocr_plate_line_only(crop: np.ndarray) -> tuple[str, float]:
+    if crop is None or crop.size == 0:
+        return "", 0.0
+    lines = _rapid_lines(_pad_plate(crop))
+    if lines:
+        return "".join(t for t, _ in lines), round(min(99.5, sum(s for _, s in lines) / len(lines)), 1)
+    return _tess_text(_pad_plate(crop), psm=7)
 
 
 def detect_and_read(frame: np.ndarray):
@@ -109,26 +257,36 @@ def detect_and_read(frame: np.ndarray):
     vehicle_type = "Phương tiện"
 
     if plate_model is not None:
-        res = plate_model.predict(frame, verbose=False, conf=0.35)[0]
+        res = plate_model.predict(frame, verbose=False, conf=0.30)[0]
         for i, b in enumerate(res.boxes.xyxy.cpu().numpy()):
             x1, y1, x2, y2 = map(int, b[:4])
             conf = float(res.boxes.conf[i].item()) if len(res.boxes.conf) > i else 0.5
-            boxes.append((max(0, x1), max(0, y1), min(w, x2), min(h, y2), conf))
+            px, py = int((x2 - x1) * 0.15), int((y2 - y1) * 0.20)
+            x1, y1 = max(0, x1 - px), max(0, y1 - py)
+            x2, y2 = min(w, x2 + px), min(h, y2 + py)
+            if x2 > x1 and y2 > y1:
+                boxes.append((x1, y1, x2, y2, conf))
 
     if veh_model is not None:
-        res_v = veh_model.predict(frame, verbose=False, classes=[2, 3, 5, 7], conf=0.35)[0]
+        res_v = veh_model.predict(frame, verbose=False, classes=[2, 3, 5, 7], conf=0.30)[0]
         if len(res_v.boxes) > 0:
             cls_id = int(res_v.boxes.cls[0].item())
             vehicle_type = VEH_NAMES.get(cls_id, "Phương tiện")
         if not boxes:
             for b, c in zip(res_v.boxes.xyxy.cpu().numpy(), res_v.boxes.conf.cpu().numpy()):
                 vx1, vy1, vx2, vy2 = map(int, b[:4])
-                py1 = vy1 + int((vy2 - vy1) * 0.45)
-                boxes.append((max(0, vx1), max(0, py1), min(w, vx2), min(h, vy2), float(c)))
+                py1 = vy1 + int((vy2 - vy1) * 0.35)
+                vx1, py1 = max(0, vx1), max(0, py1)
+                vx2, vy2 = min(w, vx2), min(h, vy2)
+                if vx2 > vx1 and vy2 > py1:
+                    boxes.append((vx1, py1, vx2, vy2, float(c)))
+
+    if not boxes:
+        boxes.append((0, 0, w, h, 0.2))
 
     best = None
     annotated = frame.copy()
-    for x1, y1, x2, y2, det_conf in boxes[:3]:
+    for x1, y1, x2, y2, det_conf in boxes[:5]:
         crop = frame[y1:y2, x1:x2]
         plate, ocr_conf = ocr_plate(crop)
         color = (16, 185, 129) if plate else (30, 64, 175)
@@ -150,6 +308,7 @@ def detect_and_read(frame: np.ndarray):
 def save_history(
     plate: str, vehicle_type: str, confidence: float, latency_ms: int, crop: np.ndarray
 ) -> dict:
+    CROPS_DIR.mkdir(parents=True, exist_ok=True)
     item_id = uuid.uuid4().hex[:10]
     crop_name = f"{item_id}.jpg"
     cv2.imwrite(str(CROPS_DIR / crop_name), crop)
@@ -161,8 +320,8 @@ def save_history(
         )
     return {
         "id": item_id,
-        "plate": plate,
-        "vehicle_type": vehicle_type,
+        "plate": html.escape(plate),
+        "vehicle_type": html.escape(vehicle_type),
         "confidence": confidence,
         "latency_ms": latency_ms,
         "crop_url": f"/crops/{crop_name}",
@@ -177,7 +336,14 @@ app.mount("/crops", StaticFiles(directory=str(CROPS_DIR)), name="crops")
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "demo_mode": DEMO_MODE}
+    return {
+        "status": "ok",
+        "demo_mode": DEMO_MODE,
+        "rapid_ocr": rapid_ocr is not None,
+        "tesseract": pytesseract is not None,
+        "plate_model": plate_model is not None,
+        "veh_model": veh_model is not None,
+    }
 
 
 @app.get("/api/history")
@@ -208,8 +374,8 @@ def delete_history(item_id: str):
     with sqlite3.connect(DB_PATH) as con:
         row = con.execute("SELECT crop_name FROM history WHERE id=?", (item_id,)).fetchone()
         con.execute("DELETE FROM history WHERE id=?", (item_id,))
-    if row:
-        p = CROPS_DIR / row[0]
+    if row and row[0]:
+        p = CROPS_DIR / Path(row[0]).name
         if p.exists():
             p.unlink()
     return {"ok": True}
@@ -370,6 +536,8 @@ HTML_PAGE = """<!doctype html>
 let mode = 'image', currentFile = null, stream = null, ws = null, timer = null;
 const drop = document.getElementById('drop'), preview = document.getElementById('preview'), video = document.getElementById('video'), loading = document.getElementById('loading');
 
+function esc(v){ return String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+
 function setMode(m){
   mode = m; stopCam();
   const isImg = m === 'image';
@@ -436,16 +604,16 @@ async function loadHistory(){
   const rows = await fetch('/api/history').then(r=>r.json());
   histBody.innerHTML = rows.map(r=>`
     <tr>
-      <td><img class="thumb" src="${r.crop_url}" alt="biển" /></td>
-      <td class="mono">${r.plate}</td>
-      <td>${r.vehicle_type}</td>
+      <td><img class="thumb" src="${esc(r.crop_url)}" alt="biển" /></td>
+      <td class="mono">${esc(r.plate)}</td>
+      <td>${esc(r.vehicle_type)}</td>
       <td>${Number(r.confidence).toFixed(1)}%</td>
-      <td><button class="btn-del" onclick="delItem('${r.id}')">Xóa</button></td>
+      <td><button class="btn-del" onclick="delItem('${esc(r.id)}')">Xóa</button></td>
     </tr>
   `).join('');
 }
 
-async function delItem(id){ await fetch(`/api/history/${id}`, {method:'DELETE'}); loadHistory(); }
+async function delItem(id){ await fetch(`/api/history/${encodeURIComponent(id)}`, {method:'DELETE'}); loadHistory(); }
 loadHistory();
 </script>
 </body>
