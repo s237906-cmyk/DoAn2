@@ -1,4 +1,6 @@
 import csv
+import hashlib
+import os
 import re
 import sqlite3
 import threading
@@ -19,6 +21,14 @@ CROPS_DIR.mkdir(parents=True, exist_ok=True)
 EXPORTS_DIR = BASE_DIR / "exports"
 EXPORTS_DIR.mkdir(parents=True, exist_ok=True)
 DB_PATH = DATA_DIR / "bien_so_vn.db"
+
+DEBUG = os.environ.get("BIENSO_DEBUG", "0") == "1"   # đặt BIENSO_DEBUG=1 để in log OCR chi tiết
+COUNT_REPEAT_IMAGES = False  # False: quét lại cùng một ảnh không tăng "xác nhận" thêm lần nữa
+
+
+def _dbg(*args):
+    if DEBUG:
+        print("[DBG]", *args)
 
 TESS_CMD = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
 try:
@@ -42,20 +52,32 @@ except Exception as e:
     print("[WARN] RapidOCR not available:", e)
     rapid_ocr = None
 
-veh_model = None
-plate_model = None
-try:
-    from ultralytics import YOLO
-    veh_path = BASE_DIR / "yolov8n.pt"
-    veh_model = YOLO(str(veh_path) if veh_path.exists() else "yolov8n.pt")
-    p_model = BASE_DIR / "models" / "plate_best.pt"
-    if p_model.exists():
-        plate_model = YOLO(str(p_model))
-except Exception as e:
-    print("[WARN] YOLO init error:", e)
+def _load_yolo(label, paths):
+    try:
+        from ultralytics import YOLO
+    except Exception as e:
+        print(f"[WARN] Chưa cài ultralytics, bỏ qua model {label}:", e)
+        return None
+    for p in paths:
+        if not (Path(p).exists() or p == "yolov8n.pt"):
+            continue
+        try:
+            model = YOLO(p)
+            print(f"[OK] Đã tải model {label}: {p}")
+            return model
+        except Exception as e:
+            print(f"[WARN] Lỗi tải model {label} từ {p}:", e)
+    print(f"[WARN] Không tải được model {label}")
+    return None
+
+
+veh_model = _load_yolo("xe", [str(BASE_DIR / "yolov8n.pt"), "yolov8n.pt"])
+_plate_pt = BASE_DIR / "models" / "plate_best.pt"
+plate_model = _load_yolo("biển số", [str(_plate_pt)]) if _plate_pt.exists() else None
+if plate_model is None and not _plate_pt.exists():
+    print("[WARN] Không thấy models/plate_best.pt")
 
 VEH_MAP = {2: "Ô tô", 3: "Xe máy", 5: "Xe khách", 7: "Xe tải"}
-PLATE_HEAD_RE = re.compile(r"^(\d{2})([A-Z]{1,2})(\d{4,6})$")
 DIPLO_PLATE_RE = re.compile(r"^(\d{2})(\d{2,3})(NG|QT|CV|NN|HC|CD|LD|DA|MD|RM)(\d{2,3})$")
 
 AD_KEYWORDS = (
@@ -134,57 +156,91 @@ def is_ad_text(raw: str) -> bool:
     return any(k in s for k in AD_KEYWORDS)
 
 
-def normalize_vn_plate_chars(s: str) -> str:
-    s = clean_alnum(s)
-    if len(s) < 6 or is_ad_text(s):
-        return ""
-    m_direct = re.match(r"^(\d{2})([A-Z]{1,2})(\d{4,5})$", s)
-    if m_direct:
-        prov, ser, tail = m_direct.groups()
-        return f"{prov}{ser}{tail}"
+# ---------------- Chuẩn hoá & kiểm tra biển số ----------------
+# Không ánh xạ B->8 ở mã tỉnh nữa (lỗi cũ: "9B139.39" bị đọc thành "98-I 3939")
+PROV_FIX = {"O": "0", "Q": "0", "I": "1", "L": "1", "Z": "2", "S": "5"}
+TAIL_FIX = {"O": "0", "Q": "0", "D": "0", "C": "0", "I": "1", "L": "1", "Z": "2", "S": "5", "B": "8", "G": "6"}
 
-    prov_map = {"O": "0", "Q": "0", "I": "1", "L": "1", "Z": "2", "S": "5", "B": "8"}
-    head = "".join(prov_map.get(c, c) for c in s[:2])
-    rest = s[2:]
-    m = re.match(r"^([A-Z0-9]{1,2})(\d{4,})$", rest)
+
+def _is_full_plate(plate: str) -> bool:
+    """Biển đủ chữ số: 2 số tỉnh + 5 số đuôi (vd 51F-970.22 có 7 chữ số)."""
+    return len(re.sub(r"\D", "", plate)) >= 7
+
+
+def _fix_prov(two: str):
+    p = "".join(PROV_FIX.get(c, c) for c in two)
+    return p if p.isdigit() and 10 <= int(p) <= 99 else None
+
+
+def _fix_tail(t: str):
+    d = "".join(TAIL_FIX.get(c, c) for c in t)
+    return d if d.isdigit() else None
+
+
+def _format_plate(prov: str, series: str, tail: str) -> str:
+    if len(tail) == 5:
+        return f"{prov}{series}-{tail[:3]}.{tail[3:]}"
+    return f"{prov}-{series} {tail}"
+
+
+def parse_one_line(raw: str):
+    """Biển 1 dòng (ô tô): 2 số tỉnh + 1-2 chữ + 4-5 số. Series không chứa chữ số."""
+    s = clean_alnum(raw)
+    if len(s) < 6 or is_ad_text(s):
+        return None
+    prov = _fix_prov(s[:2])
+    if prov is None:
+        return None
+    m = re.fullmatch(r"([A-Z]{1,2})([A-Z0-9]{4,5})", s[2:])
+    if not m:
+        return None
+    tail = _fix_tail(m.group(2))
+    return (prov, m.group(1), tail) if tail else None
+
+
+def two_line_plate(top_raw: str, bottom_raw: str) -> str:
+    """Biển xe máy 2 dòng: dòng trên = 2 số tỉnh + series (vd F1), dòng dưới = 4-5 số."""
+    top = clean_alnum(top_raw)
+    if not (3 <= len(top) <= 5) or is_ad_text(top):
+        return ""
+    prov = _fix_prov(top[:2])
+    if prov is None:
+        return ""
+    rest = top[2:]
+    if len(rest) == 2 and rest[1] in "IL":      # "F1" hay bị đọc thành "FI" / "FL"
+        rest = rest[0] + "1"
+    m = re.fullmatch(r"([A-Z]{1,2})([1-9]?)", rest)
     if not m:
         return ""
-    ser_raw, tail_raw = m.group(1), m.group(2)
-    ser_map = {"0": "D", "1": "I", "8": "B"}
-    series = "".join(ser_map.get(c, c) if i == 0 and c in ser_map else c for i, c in enumerate(ser_raw))
-    tail_map = {"O": "0", "Q": "0", "I": "1", "L": "1"}
-    tail = "".join(tail_map.get(c, c) for c in tail_raw)
-    return f"{head}{series}{tail}"
-
-
-def format_vn_plate(s: str) -> str:
-    m = re.match(r"^(\d{2})([A-Z]{1,2})(\d{3})(\d{2})$", s)
-    if m:
-        return f"{m.group(1)}{m.group(2)}-{m.group(3)}.{m.group(4)}"
-    m2 = re.match(r"^(\d{2})([A-Z]{1,2})(\d{4,5})$", s)
-    if m2:
-        return f"{m2.group(1)}-{m2.group(2)} {m2.group(3)}"
-    return s
+    # Xe máy 1 chữ cái mà không có số (vd "F" thay cho "F1") là OCR bị thiếu ký tự -> bỏ
+    if len(m.group(1)) == 1 and not m.group(2):
+        return ""
+    tail = _fix_tail(clean_alnum(bottom_raw))
+    if not tail or len(tail) != 5:          # biển xe máy chuẩn luôn có 5 số (xxx.xx)
+        return ""
+    return _format_plate(prov, m.group(1) + m.group(2), tail)
 
 
 def normalize_and_clamp_vn_plate(raw_compact: str) -> str:
-    raw_clean = clean_alnum(raw_compact)
-    if raw_clean and not is_ad_text(raw_clean):
-        m_diplo = DIPLO_PLATE_RE.match(raw_clean)
-        if m_diplo:
-            a, b, c, d = m_diplo.groups()
-            return f"{a}-{b} {c}-{d}"
+    s = clean_alnum(raw_compact)
+    if len(s) < 6 or is_ad_text(s):
+        return ""
+    m_diplo = DIPLO_PLATE_RE.match(s)
+    if m_diplo:
+        a, b, c, d = m_diplo.groups()
+        return f"{a}-{b} {c}-{d}"
+    parsed = parse_one_line(s)
+    return _format_plate(*parsed) if parsed else ""
 
-    s = normalize_vn_plate_chars(raw_compact)
-    m = PLATE_HEAD_RE.match(s)
-    if not m:
-        return ""
-    prov, series, tail = m.group(1), m.group(2), m.group(3)
-    if len(tail) > 5:
-        tail = tail[:5]
-    if len(tail) < 4:
-        return ""
-    return format_vn_plate(f"{prov}{series}{tail}")
+
+def format_vn_plate(s: str) -> str:
+    """Dùng khi người dùng tự sửa biển. Nếu gõ dạng 69F1..., giữ nguyên chữ số series."""
+    s = clean_alnum(s)
+    m = re.fullmatch(r"(\d{2})([A-Z]{1,2}[1-9])(\d{5})", s)
+    if m:
+        return _format_plate(m.group(1), m.group(2), m.group(3))
+    parsed = parse_one_line(s)
+    return _format_plate(*parsed) if parsed else s
 
 
 def update_plate_record(record_id: str, new_plate_raw: str) -> tuple[bool, str]:
@@ -278,87 +334,142 @@ def _ocr_line_tess(crop: np.ndarray) -> tuple[str, float]:
     return "", 0.0
 
 
-def _ocr_line_rapid_or_tess(crop: np.ndarray) -> tuple[str, float]:
+def _rapid_items(img) -> list:
+    """Các mảnh chữ RapidOCR đọc được, kèm toạ độ để ghép thành dòng."""
+    if rapid_ocr is None or img is None or img.size == 0:
+        return []
+    try:
+        res, _ = rapid_ocr(img)
+    except Exception:
+        return []
+    items = []
+    for it in res or []:
+        score = float(it[2]) if len(it) > 2 else 0.7
+        txt = clean_alnum(it[1])
+        if score < 0.55 or not txt or is_ad_text(txt):
+            continue
+        xs = [p[0] for p in it[0]]
+        ys = [p[1] for p in it[0]]
+        items.append({"t": txt, "s": score, "x1": min(xs), "x2": max(xs), "y1": min(ys), "y2": max(ys)})
+    return items
+
+
+def _group_rows(items: list) -> list:
+    """Gom các mảnh chữ cùng một dòng theo toạ độ y, sắp từ trên xuống dưới."""
+    rows = []
+    for it in sorted(items, key=lambda i: (i["y1"] + i["y2"]) / 2):
+        cy, hh = (it["y1"] + it["y2"]) / 2, it["y2"] - it["y1"]
+        for row in rows:
+            if abs(cy - row["cy"]) <= 0.5 * max(hh, row["h"]):
+                row["items"].append(it)
+                row["h"] = max(row["h"], hh)
+                break
+        else:
+            rows.append({"cy": cy, "h": hh, "items": [it]})
+    return [sorted(r["items"], key=lambda i: i["x1"]) for r in rows]
+
+
+def _row_variants(items: list) -> list:
+    """Ghép các mảnh trong một dòng.
+    RapidOCR đôi khi tách hai mảnh chồng lên nhau và ký tự ở chỗ chồng bị lặp
+    (vd '51F-9' + '970.22' -> '51F9970...' lặp số 9). Nên thử cả bản ghép thường
+    và bản bỏ ký tự cuối của mảnh trước khi nó chồng lên mảnh sau."""
+    plain = "".join(i["t"] for i in items)
+    dedup = ""
+    for idx, it in enumerate(items):
+        t = it["t"]
+        char_w = (it["x2"] - it["x1"]) / max(len(t), 1)
+        if idx + 1 < len(items) and len(t) > 1 and items[idx + 1]["x1"] < it["x2"] - 0.3 * char_w:
+            t = t[:-1]
+        dedup += t
+    return [plain] if dedup == plain else [plain, dedup]
+
+
+def _read_lines(img) -> list:
+    """Danh sách dòng chữ từ trên xuống: [(các biến thể chuỗi, điểm trung bình), ...]."""
+    items = _rapid_items(img)
+    if items:
+        return [(_row_variants(row), sum(i["s"] for i in row) / len(row)) for row in _group_rows(items)]
+    txt, sc = _ocr_line_tess(img)
+    return [([txt], sc)] if txt else []
+
+
+def _pad_plate(img: np.ndarray) -> np.ndarray:
+    """Thêm viền cùng màu nền biển. RapidOCR hay bỏ sót ký tự sát mép khi crop sát biển."""
+    h, w = img.shape[:2]
+    border = np.concatenate([img[0], img[-1], img[:, 0], img[:, -1]]).reshape(-1, img.shape[2])
+    color = tuple(int(c) for c in np.median(border, axis=0))
+    p = max(10, int(0.12 * min(h, w)))
+    return cv2.copyMakeBorder(img, p, p, p, p, cv2.BORDER_CONSTANT, value=color)
+
+
+def _dot_alternatives(plate: str):
+    """Biển ô tô có dấu chấm tròn nhỏ giữa series và dãy số (vd 30F·256.58).
+    OCR hay đọc dấu đó thành chữ C/O/Q nên thành series 2 chữ (30FC). Trả về biển đã bỏ chữ đó, hoặc None."""
+    m = re.fullmatch(r"(\d{2})([A-Z])([COQ])-(\d{3}\.\d{2})", plate)
+    return f"{m.group(1)}{m.group(2)}-{m.group(4)}" if m else None
+
+
+def ocr_plate_flexible(crop: np.ndarray):
+    """Trả về (biển số, độ tin cậy, có kết quả hay không, bố cục '1 dòng' / '2 dòng')."""
     if crop is None or crop.size == 0:
-        return "", 0.0
-    if rapid_ocr is not None:
-        try:
-            res, _ = rapid_ocr(crop)
-            if res:
-                parts, scores = [], []
-                for item in res:
-                    txt = clean_alnum(item[1])
-                    sc = float(item[2]) if len(item) > 2 else 0.7
-                    if sc >= 0.55 and txt and not is_ad_text(txt):
-                        parts.append(txt)
-                        scores.append(sc)
-                if parts:
-                    return "".join(parts), sum(scores) / len(scores)
-        except Exception:
-            pass
-    return _ocr_line_tess(crop)
-
-
-def _ocr_variants(crop: np.ndarray) -> list[tuple[str, float]]:
-    out: list[tuple[str, float]] = []
-    txt, sc = _ocr_line_rapid_or_tess(crop)
-    if txt:
-        out.append((txt, sc))
-    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
-    up = cv2.resize(gray, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
-    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(up)
-    txt2, sc2 = _ocr_line_rapid_or_tess(cv2.cvtColor(clahe, cv2.COLOR_GRAY2BGR))
-    if txt2:
-        out.append((txt2, sc2 * 0.98))
-    return out
-
-
-def ocr_plate_flexible(crop: np.ndarray) -> tuple[str, int, bool]:
-    if crop is None or crop.size == 0:
-        return "", 0, False
+        return "", 0, False, ""
     h, w = crop.shape[:2]
     if w < 36 or h < 18:
-        return "", 0, False
+        return "", 0, False, ""
 
     ratio_y = 0.12 if (w / max(h, 1)) > 2.8 else 0.03
     inner = trim_border(crop, ratio_x=0.04, ratio_y=ratio_y)
     ih, iw = inner.shape[:2]
+    aspect = iw / max(ih, 1)
 
-    raw_cands: list[tuple[str, float]] = []
-    if 0.45 <= (iw / max(ih, 1)) <= 2.1 and ih >= 32:
-        top = inner[: int(ih * 0.52), :]
-        bot = inner[int(ih * 0.46) :, :]
-        t_list = _ocr_variants(top)
-        b_list = _ocr_variants(bot)
-        for t_txt, t_sc in t_list[:1]:
-            for b_txt, b_sc in b_list[:1]:
-                if len(t_txt) >= 3 and len(b_txt) >= 4:
-                    raw_cands.append((t_txt + b_txt, (t_sc + b_sc) / 2))
+    # Ba lượt OCR, lượt có viền đáng tin nhất (RapidOCR bỏ sót ký tự sát mép khi không có viền);
+    # lượt CLAHE hay đọc biểu tượng tròn trên biển thành chữ "C" nên được ưu tiên thấp nhất.
+    padded = _pad_plate(inner)
+    gray = cv2.cvtColor(padded, cv2.COLOR_BGR2GRAY)
+    up = cv2.resize(gray, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
+    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(up)
+    passes = [
+        (_read_lines(padded), 1.00),
+        (_read_lines(inner), 0.92),
+        (_read_lines(cv2.cvtColor(clahe, cv2.COLOR_GRAY2BGR)), 0.85),
+    ]
 
-    raw_cands.extend(_ocr_variants(inner))
+    cands = []  # ((mức ưu tiên, số chữ số, điểm), biển, bố cục, chỉ số lượt OCR)
+    for pi, (lines, mult) in enumerate(passes):
+        for variants, sc in lines:                       # biển 1 dòng
+            for v in variants:
+                plate = normalize_and_clamp_vn_plate(v)
+                if plate:
+                    options = [(plate, 0.9)]
+                    alt = _dot_alternatives(plate)
+                    if alt:                              # ưu tiên bản bỏ chữ giả (dấu chấm)
+                        options = [(alt, 1.0), (plate, 0.9)]
+                    for p, wgt in options:
+                        prio = 2 if _is_full_plate(p) else 1
+                        cands.append(((prio, len(re.sub(r"\D", "", p)), sc * mult * wgt), p, "1 dòng", pi))
+        if 0.8 <= aspect <= 2.3:                         # biển 2 dòng (xe máy): chỉ khi khung có tỷ lệ xe máy
+            for (v1, s1), (v2, s2) in zip(lines, lines[1:]):
+                for t1 in v1[:2]:
+                    for t2 in v2[:2]:
+                        plate = two_line_plate(t1, t2)
+                        if plate:
+                            cands.append(((3, len(re.sub(r"\D", "", plate)), (s1 + s2) / 2 * mult), plate, "2 dòng", pi))
 
-    scored: list[tuple[tuple[int, int, float], str]] = []
-    for raw_txt, score in raw_cands:
-        plate = normalize_and_clamp_vn_plate(raw_txt)
-        if plate:
-            digits_len = len(re.sub(r"\D", "", plate))
-            scored.append(((2, digits_len, score), plate))
-            continue
-        s = clean_alnum(raw_txt)
-        m_diplo = DIPLO_PLATE_RE.match(s)
-        if m_diplo and not is_ad_text(s):
-            a, b, c, d = m_diplo.groups()
-            fmt = f"{a}-{b} {c}-{d}"
-            digits_len = len(re.sub(r"\D", "", fmt))
-            scored.append(((2, digits_len, score), fmt))
+    if not cands:
+        _dbg("không đọc được biển; các dòng OCR =", [v for vs, _ in passes[0][0] for v in vs])
+        return "", 0, False, ""
 
-    if not scored:
-        return "", 0, False
-
-    scored.sort(key=lambda x: x[0], reverse=True)
-    best_key, best_plate = scored[0]
+    # Biển nào được nhiều lượt OCR cùng đọc ra thì đáng tin hơn
+    votes: dict[str, set] = {}
+    for _, plate, _, pi in cands:
+        votes.setdefault(plate, set()).add(pi)
+    cands.sort(key=lambda c: (c[0][0], c[0][1], len(votes[c[1]]), c[0][2]), reverse=True)
+    best_key, best_plate, layout, _ = cands[0]
     conf = int(min(99, max(50, best_key[2] * 100)))
-    return best_plate, conf, True
+    if not _is_full_plate(best_plate):
+        conf = min(conf, 70)     # đuôi chưa đủ 5 số: có thể đọc thiếu, không cho tin cậy cao
+    return best_plate, conf, True, layout
 
 
 def _iou(a, b) -> float:
@@ -387,7 +498,7 @@ def _extract_candidates(frame: np.ndarray, veh_boxes=None):
                 bw, bh = x2 - x1, y2 - y1
                 if bw < 28 or bh < 16:
                     continue
-                px, py = int(bw * 0.14), int(bh * 0.12)
+                px, py = int(bw * 0.18), int(bh * 0.22)
                 box = (max(0, x1 - px), max(0, y1 - py), min(w, x2 + px), min(h, y2 + py))
                 if ((box[2] - box[0]) * (box[3] - box[1])) < frame_area * 0.55:
                     raw_boxes.append(box)
@@ -430,6 +541,12 @@ def _match_vehicle_type(box, veh_boxes, default_type: str) -> str:
     return best_type
 
 
+def _expand_box(box, w: int, h: int, px: float = 0.22, py: float = 0.28):
+    x1, y1, x2, y2 = box
+    dx, dy = int((x2 - x1) * px), int((y2 - y1) * py)
+    return (max(0, x1 - dx), max(0, y1 - dy), min(w, x2 + dx), min(h, y2 + dy))
+
+
 def analyze_frame(frame: np.ndarray):
     veh_count = 0
     veh_type = "Không rõ xe"
@@ -448,30 +565,64 @@ def analyze_frame(frame: np.ndarray):
         except Exception as e:
             print("[WARN] veh_model predict error:", e)
 
+    h, w = frame.shape[:2]
     boxes = _extract_candidates(frame, veh_boxes=veh_boxes)
     detections = []
     accepted_boxes = []
 
-    for (x1, y1, x2, y2) in boxes[:12]:
-        if x2 <= x1 or y2 <= y1:
-            continue
-        if any(_iou((x1, y1, x2, y2), ab) >= 0.45 for ab in accepted_boxes):
-            continue
+    fh, fw = frame.shape[:2]
+
+    def _read(box):
+        """Đọc khung; nếu chưa đủ số thì thử khung nới rộng. Trả về (biển, conf, bố cục, khung đã dùng)."""
+        best = None
+        for b in dict.fromkeys([box, _expand_box(box, fw, fh)]):   # bỏ khung trùng
+            x1, y1, x2, y2 = b
+            plate, conf, ok, layout = ocr_plate_flexible(frame[y1:y2, x1:x2])
+            if not ok or conf < 58:
+                continue
+            key = (_is_full_plate(plate), conf)
+            if best is None or key > best[0]:
+                best = (key, plate, conf, layout, b)
+            if key[0] and conf >= 80:
+                break
+        return None if best is None else best[1:]
+
+    def _add(box, res):
+        plate, conf, layout = res
+        x1, y1, x2, y2 = box
         crop = frame[y1:y2, x1:x2]
-        sharp = sharpness_score(crop)
-        plate, conf, ok = ocr_plate_flexible(crop)
-        if not ok or conf < 58:
-            continue
-        accepted_boxes.append((x1, y1, x2, y2))
+        vtype = _match_vehicle_type(box, veh_boxes, veh_type)
+        if vtype == "Không rõ xe" and layout == "2 dòng":
+            vtype = "Xe máy"          # biển 2 dòng gần như luôn là xe máy
+        accepted_boxes.append(box)
         detections.append({
-            "box": (x1, y1, x2, y2),
+            "box": box,
             "plate": plate,
             "color": detect_color(crop),
-            "vehicle_type": _match_vehicle_type((x1, y1, x2, y2), veh_boxes, veh_type),
+            "vehicle_type": vtype,
             "confidence": conf,
-            "sharpness": sharp,
+            "sharpness": sharpness_score(crop),
             "crop": crop.copy(),
         })
+
+    for box in boxes[:12]:
+        x1, y1, x2, y2 = box
+        if x2 <= x1 or y2 <= y1:
+            continue
+        if any(_iou(box, ab) >= 0.45 for ab in accepted_boxes):
+            continue
+        res = _read(box)
+        if res is None:
+            _dbg("khung không đọc được:", box)
+            continue
+        _add(res[3], res[:3])
+
+    # Dự phòng: các khung của model không đọc được thì thử đọc toàn ảnh
+    full = (0, 0, w, h)
+    if not detections and all(_iou(full, b) < 0.9 for b in boxes):
+        res = _read(full)
+        if res is not None:
+            _add(res[3], res[:3])
     return veh_count, detections
 
 
@@ -497,6 +648,8 @@ class App:
         self.latest_veh_count = 0
         self.latest_dets = []
         self.session_ids = set()
+        self.counted_keys = set()
+        self._last_refresh = 0.0
 
         self.video_buffer = {}
         self.last_saved_ts = {}
@@ -508,6 +661,7 @@ class App:
 
         self._build_ui()
         self._refresh_all()
+        self._show_model_status()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
     def _build_ui(self):
@@ -690,6 +844,15 @@ class App:
 
         self._paint_buttons()
 
+    def _show_model_status(self):
+        warns = []
+        if veh_model is None:
+            warns.append("chưa có model xe (yolov8n.pt) nên không đếm được xe")
+        if plate_model is None:
+            warns.append("chưa có models/plate_best.pt nên đọc toàn khung, kém chính xác")
+        if warns:
+            self.lbl_status.configure(text="Cảnh báo: " + "; ".join(warns))
+
     def _pill(self, parent, text):
         lbl = tk.Label(parent, text=text, bg="#1E293B", fg="#93C5FD", font=("Segoe UI", 9, "bold"), padx=10, pady=5)
         lbl.pack(side="left", padx=4)
@@ -802,7 +965,15 @@ class App:
             self.root.after(0, self.stop)
             return
         vc, dets = analyze_frame(frame)
+        try:
+            img_key = hashlib.sha1(Path(self.file_path).read_bytes()).hexdigest()
+        except Exception:
+            img_key = self.file_path
         for d in dets:
+            k = (img_key, d["plate"])
+            if not COUNT_REPEAT_IMAGES and k in self.counted_keys:
+                continue
+            self.counted_keys.add(k)
             self._save_capture(d, frame, "Ảnh")
         self.root.after(0, lambda: self._finish_image(frame, vc, dets))
 
@@ -830,7 +1001,10 @@ class App:
             with self.ai_lock:
                 self.latest_veh_count = vc
                 self.latest_dets = dets
-            self.root.after(0, self._refresh_all)
+            now = time.time()
+            if now - self._last_refresh >= 1.0:   # không vẽ lại thẻ mỗi khung hình
+                self._last_refresh = now
+                self.root.after(0, self._refresh_all)
 
     def _video_loop(self):
         if not self.running or self.cap is None:
