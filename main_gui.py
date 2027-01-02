@@ -5,23 +5,15 @@ import re
 import sqlite3
 import threading
 import time
+import tkinter as tk
 import uuid
 from pathlib import Path
-
-try:
-    import tkinter as tk
-    from tkinter import filedialog, messagebox
-except ImportError:
-    tk = filedialog = messagebox = None
+from tkinter import filedialog, messagebox
 
 import cv2
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageTk
 
-try:
-    from PIL import ImageTk
-except Exception:
-    ImageTk = None
 
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
