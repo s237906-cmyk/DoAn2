@@ -13,9 +13,15 @@ try:
     from tkinter import filedialog, messagebox
 except ImportError:
     tk = filedialog = messagebox = None
+
 import cv2
 import numpy as np
-from PIL import Image, ImageTk
+from PIL import Image
+
+try:
+    from PIL import ImageTk
+except Exception:
+    ImageTk = None
 
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
