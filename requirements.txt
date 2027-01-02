@@ -4,3 +4,6 @@ pillow>=10.0.0
 pytesseract>=0.3.10
 ultralytics>=8.2.0
 torch>=2.1.0
+fastapi>=0.115.0
+uvicorn[standard]>=0.30.0
+python-multipart>=0.0.9
