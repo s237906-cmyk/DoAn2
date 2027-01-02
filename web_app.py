@@ -1,4 +1,458 @@
-﻿Set-Content -Path .\web_app.py -Value (Get-Clipboard -Raw) -Encoding utf8
-git add web_app.py
-git commit -m "fix: restore web_app.py with FastAPI app"
-git push origin main
+﻿import base64
+import os
+import re
+import sqlite3
+import time
+import uuid
+from pathlib import Path
+
+import cv2
+import numpy as np
+from fastapi import FastAPI, File, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+
+BASE_DIR = Path(__file__).resolve().parent
+DATA_DIR = BASE_DIR / "data"
+CROPS_DIR = DATA_DIR / "crops"
+CROPS_DIR.mkdir(parents=True, exist_ok=True)
+DB_PATH = DATA_DIR / "history_web.db"
+
+DEMO_MODE = os.getenv("DEMO_MODE", "0") == "1"
+TESS_EXE = Path(r"C:\Program Files\Tesseract-OCR\tesseract.exe")
+
+try:
+    import pytesseract
+    if TESS_EXE.exists():
+        pytesseract.pytesseract.tesseract_cmd = str(TESS_EXE)
+except Exception:
+    pytesseract = None
+
+veh_model = None
+plate_model = None
+if not DEMO_MODE:
+    try:
+        from ultralytics import YOLO
+        veh_weight = BASE_DIR / "yolov8n.pt"
+        veh_model = YOLO(str(veh_weight) if veh_weight.exists() else "yolov8n.pt")
+        p_path = BASE_DIR / "models" / "plate_best.pt"
+        if p_path.exists():
+            plate_model = YOLO(str(p_path))
+    except Exception:
+        veh_model = None
+        plate_model = None
+
+VN_PLATE_RE = re.compile(r"^(?:\d{2}[A-Z]{1,2}\d{4,5}|\d{2}[A-Z]\d{3}\.\d{2})$")
+VEH_NAMES = {2: "Ô tô", 3: "Xe máy", 5: "Xe khách", 7: "Xe tải"}
+
+
+def init_db() -> None:
+    with sqlite3.connect(DB_PATH) as con:
+        con.execute(
+            """
+            CREATE TABLE IF NOT EXISTS history (
+                id TEXT PRIMARY KEY,
+                plate TEXT,
+                vehicle_type TEXT,
+                confidence REAL,
+                latency_ms INTEGER,
+                crop_name TEXT,
+                created_at TEXT
+            )
+            """
+        )
+
+
+def normalize_plate(raw: str) -> str:
+    s = re.sub(r"[^A-Z0-9.]", "", raw.upper())
+    return s.replace("O", "0").replace("Q", "0")
+
+
+def ocr_plate(crop: np.ndarray) -> tuple[str, float]:
+    if crop.size == 0 or pytesseract is None:
+        return "", 0.0
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    gray = cv2.resize(gray, None, fx=2.2, fy=2.2, interpolation=cv2.INTER_CUBIC)
+    candidates = [
+        gray,
+        cv2.bitwise_not(gray),
+        cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)[1],
+    ]
+    best_text, best_conf = "", 0.0
+    for img in candidates:
+        try:
+            data = pytesseract.image_to_data(
+                img,
+                config="--psm 7 -c tessedit_char_whitelist=ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-",
+                output_type=pytesseract.Output.DICT,
+            )
+            words = [
+                w for w, c in zip(data["text"], data["conf"])
+                if str(c) not in ("-1", "") and w.strip()
+            ]
+            if not words:
+                continue
+            text = normalize_plate("".join(words))
+            confs = [float(c) for c in data["conf"] if str(c) not in ("-1", "")]
+            conf = round(sum(confs) / max(len(confs), 1), 1)
+            if VN_PLATE_RE.match(text) and conf > best_conf:
+                best_text, best_conf = text, min(conf, 99.5)
+        except Exception:
+            continue
+    return best_text, best_conf
+
+
+def detect_and_read(frame: np.ndarray):
+    t0 = time.perf_counter()
+    h, w = frame.shape[:2]
+    boxes = []
+    vehicle_type = "Phương tiện"
+
+    if plate_model is not None:
+        res = plate_model.predict(frame, verbose=False, conf=0.35)[0]
+        for i, b in enumerate(res.boxes.xyxy.cpu().numpy()):
+            x1, y1, x2, y2 = map(int, b[:4])
+            conf = float(res.boxes.conf[i].item()) if len(res.boxes.conf) > i else 0.5
+            boxes.append((max(0, x1), max(0, y1), min(w, x2), min(h, y2), conf))
+
+    if veh_model is not None:
+        res_v = veh_model.predict(frame, verbose=False, classes=[2, 3, 5, 7], conf=0.35)[0]
+        if len(res_v.boxes) > 0:
+            cls_id = int(res_v.boxes.cls[0].item())
+            vehicle_type = VEH_NAMES.get(cls_id, "Phương tiện")
+        if not boxes:
+            for b, c in zip(res_v.boxes.xyxy.cpu().numpy(), res_v.boxes.conf.cpu().numpy()):
+                vx1, vy1, vx2, vy2 = map(int, b[:4])
+                py1 = vy1 + int((vy2 - vy1) * 0.45)
+                boxes.append((max(0, vx1), max(0, py1), min(w, vx2), min(h, vy2), float(c)))
+
+    best = None
+    annotated = frame.copy()
+    for x1, y1, x2, y2, det_conf in boxes[:3]:
+        crop = frame[y1:y2, x1:x2]
+        plate, ocr_conf = ocr_plate(crop)
+        color = (16, 185, 129) if plate else (30, 64, 175)
+        cv2.rectangle(annotated, (x1, y1), (x2, y2), color, 2)
+        if plate:
+            score = round(ocr_conf * 0.7 + det_conf * 30, 1)
+            if best is None or score > best["confidence"]:
+                best = {
+                    "plate": plate,
+                    "confidence": min(score, 99.8),
+                    "crop": crop,
+                    "box": [x1, y1, x2, y2],
+                }
+
+    latency_ms = int((time.perf_counter() - t0) * 1000)
+    return annotated, best, vehicle_type, latency_ms
+
+
+def save_history(
+    plate: str, vehicle_type: str, confidence: float, latency_ms: int, crop: np.ndarray
+) -> dict:
+    item_id = uuid.uuid4().hex[:10]
+    crop_name = f"{item_id}.jpg"
+    cv2.imwrite(str(CROPS_DIR / crop_name), crop)
+    created_at = time.strftime("%H:%M:%S")
+    with sqlite3.connect(DB_PATH) as con:
+        con.execute(
+            "INSERT INTO history VALUES (?,?,?,?,?,?,?)",
+            (item_id, plate, vehicle_type, confidence, latency_ms, crop_name, created_at),
+        )
+    return {
+        "id": item_id,
+        "plate": plate,
+        "vehicle_type": vehicle_type,
+        "confidence": confidence,
+        "latency_ms": latency_ms,
+        "crop_url": f"/crops/{crop_name}",
+        "created_at": created_at,
+    }
+
+
+app = FastAPI(title="VN LPR AI")
+init_db()
+app.mount("/crops", StaticFiles(directory=str(CROPS_DIR)), name="crops")
+
+
+@app.get("/health")
+def health():
+    return {"status": "ok", "demo_mode": DEMO_MODE}
+
+
+@app.get("/api/history")
+def get_history():
+    with sqlite3.connect(DB_PATH) as con:
+        rows = con.execute(
+            """
+            SELECT id, plate, vehicle_type, confidence, latency_ms, crop_name, created_at
+            FROM history ORDER BY rowid DESC LIMIT 5
+            """
+        ).fetchall()
+    return [
+        {
+            "id": r[0],
+            "plate": r[1],
+            "vehicle_type": r[2],
+            "confidence": r[3],
+            "latency_ms": r[4],
+            "crop_url": f"/crops/{r[5]}",
+            "created_at": r[6],
+        }
+        for r in rows
+    ]
+
+
+@app.delete("/api/history/{item_id}")
+def delete_history(item_id: str):
+    with sqlite3.connect(DB_PATH) as con:
+        row = con.execute("SELECT crop_name FROM history WHERE id=?", (item_id,)).fetchone()
+        con.execute("DELETE FROM history WHERE id=?", (item_id,))
+    if row:
+        p = CROPS_DIR / row[0]
+        if p.exists():
+            p.unlink()
+    return {"ok": True}
+
+
+@app.post("/api/recognize")
+async def recognize_image(file: UploadFile = File(...)):
+    raw = await file.read()
+    arr = np.frombuffer(raw, np.uint8)
+    frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    if frame is None:
+        return JSONResponse({"error": "Ảnh không hợp lệ"}, status_code=400)
+    annotated, best, veh_type, latency_ms = detect_and_read(frame)
+    _, buf = cv2.imencode(".jpg", annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+    img_b64 = "data:image/jpeg;base64," + base64.b64encode(buf).decode()
+    record = None
+    if best:
+        record = save_history(
+            best["plate"], veh_type, best["confidence"], latency_ms, best["crop"]
+        )
+    return {
+        "image": img_b64,
+        "plate": best["plate"] if best else None,
+        "confidence": best["confidence"] if best else 0,
+        "vehicle_type": veh_type,
+        "latency_ms": latency_ms,
+        "record": record,
+    }
+
+
+@app.websocket("/ws/stream")
+async def stream_ws(ws: WebSocket):
+    await ws.accept()
+    busy = False
+    last_plate = ""
+    last_emit = 0.0
+    try:
+        while True:
+            data = await ws.receive_bytes()
+            if busy:
+                continue
+            busy = True
+            try:
+                arr = np.frombuffer(data, np.uint8)
+                frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+                if frame is None:
+                    continue
+                annotated, best, veh_type, latency_ms = detect_and_read(frame)
+                _, buf = cv2.imencode(".jpg", annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
+                payload = {
+                    "image": "data:image/jpeg;base64," + base64.b64encode(buf).decode(),
+                    "vehicle_type": veh_type,
+                    "latency_ms": latency_ms,
+                    "matched": None,
+                }
+                now = time.time()
+                if best and (best["plate"] != last_plate or now - last_emit > 2.5):
+                    last_plate = best["plate"]
+                    last_emit = now
+                    rec = save_history(
+                        best["plate"], veh_type, best["confidence"], latency_ms, best["crop"]
+                    )
+                    payload["matched"] = rec
+                await ws.send_json(payload)
+            finally:
+                busy = False
+    except WebSocketDisconnect:
+        pass
+
+
+HTML_PAGE = """<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>VN LPR AI</title>
+<style>
+  :root{--bg:#F8FAFC;--card:#fff;--primary:#1E40AF;--ok:#10B981;--text:#0F172A;--muted:#64748B;--line:#E2E8F0}
+  *{box-sizing:border-box} body{margin:0;background:var(--bg);color:var(--text);font-family:system-ui,-apple-system,sans-serif}
+  header{background:var(--card);border-bottom:1px solid var(--line);padding:14px 20px;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
+  .brand{font-weight:700;font-size:18px;color:var(--primary)}
+  .mode-group{display:flex;gap:8px}
+  .wrap{max-width:1280px;margin:20px auto;padding:0 16px;display:grid;grid-template-columns:1.5fr 1fr;gap:20px}
+  @media (max-width:900px){.wrap{grid-template-columns:1fr}}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:18px}
+  .drop{border:2px dashed #CBD5E1;border-radius:12px;min-height:360px;display:flex;align-items:center;justify-content:center;position:relative;overflow:hidden;background:#F1F5F9}
+  .drop.active{border-color:var(--primary)}
+  .drop img,.drop video{width:100%;max-height:480px;object-fit:contain;display:block}
+  .loading{position:absolute;inset:0;background:rgba(15,23,42,.45);color:#fff;display:none;align-items:center;justify-content:center;font-weight:600;font-size:16px}
+  .loading.show{display:flex}
+  .actions{display:flex;gap:12px;margin-top:14px;flex-wrap:wrap}
+  button{border:0;border-radius:10px;padding:14px 20px;font-size:16px;font-weight:600;cursor:pointer}
+  button:disabled{opacity:.45;cursor:not-allowed}
+  .btn-primary{background:var(--primary);color:#fff;flex:1;min-width:170px}
+  .btn-ok{background:var(--ok);color:#fff;min-width:140px}
+  .btn-ghost{background:#E2E8F0;color:var(--text)}
+  .btn-del{background:#FEE2E2;color:#B91C1C;padding:8px 12px;font-size:13px;border-radius:8px}
+  .hero{border:1px solid var(--line);border-left:5px solid var(--ok);border-radius:12px;padding:16px;background:#F8FAFC}
+  .plate{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:34px;font-weight:800;letter-spacing:2px;color:var(--primary)}
+  .meta{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-top:12px;font-size:14px;color:var(--muted)}
+  .meta strong{display:block;color:var(--text);font-size:16px}
+  table{width:100%;border-collapse:collapse;margin-top:12px}
+  th,td{padding:8px 6px;border-bottom:1px solid var(--line);text-align:left;font-size:13px;vertical-align:middle}
+  .thumb{width:76px;height:36px;object-fit:cover;border-radius:6px;border:1px solid var(--line)}
+  .mono{font-family:ui-monospace,monospace;font-weight:700}
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">VN LPR AI</div>
+  <div class="mode-group">
+    <button id="modeImg" class="btn-primary" onclick="setMode('image')">Tải ảnh lên</button>
+    <button id="modeCam" class="btn-ghost" onclick="setMode('cam')">Camera trực tiếp</button>
+  </div>
+</header>
+
+<main class="wrap">
+  <section class="card">
+    <div id="drop" class="drop" ondragover="event.preventDefault();drop.classList.add('active')" ondragleave="drop.classList.remove('active')" ondrop="onDrop(event)">
+      <span id="placeholder" style="color:#64748B;padding:20px;text-align:center">Kéo-thả ảnh JPG/PNG vào đây hoặc bấm "Tải ảnh khác"</span>
+      <img id="preview" style="display:none" />
+      <video id="video" autoplay playsinline muted style="display:none"></video>
+      <div id="loading" class="loading">AI đang quét...</div>
+    </div>
+    <input id="fileInput" type="file" accept="image/jpeg,image/png" hidden onchange="onFile(this.files[0])" />
+    <div class="actions" id="imgActions">
+      <button id="btnRun" class="btn-primary" onclick="runImage()" disabled>Nhận diện ngay</button>
+      <button class="btn-ghost" onclick="fileInput.click()">Tải ảnh khác</button>
+    </div>
+    <div class="actions" id="camActions" style="display:none">
+      <button id="btnStart" class="btn-ok" onclick="startCam()">Bắt đầu</button>
+      <button id="btnStop" class="btn-ghost" onclick="stopCam()" disabled>Dừng</button>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="hero">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+        <div id="plateText" class="plate">---</div>
+        <button class="btn-ghost" style="padding:10px 14px;font-size:14px" onclick="copyPlate()">Copy</button>
+      </div>
+      <div class="meta">
+        <div>Độ chính xác<strong id="confText">0%</strong></div>
+        <div>Thời gian<strong id="msText">0 ms</strong></div>
+        <div>Loại xe<strong id="vehText">---</strong></div>
+      </div>
+    </div>
+
+    <h3 style="margin:18px 0 6px;font-size:15px">5 lượt nhận diện gần nhất</h3>
+    <table>
+      <thead><tr><th>Biển</th><th>Số xe</th><th>Loại</th><th>%</th><th></th></tr></thead>
+      <tbody id="histBody"></tbody>
+    </table>
+  </section>
+</main>
+
+<script>
+let mode = 'image', currentFile = null, stream = null, ws = null, timer = null;
+const drop = document.getElementById('drop'), preview = document.getElementById('preview'), video = document.getElementById('video'), loading = document.getElementById('loading');
+
+function setMode(m){
+  mode = m; stopCam();
+  const isImg = m === 'image';
+  modeImg.className = isImg ? 'btn-primary' : 'btn-ghost';
+  modeCam.className = isImg ? 'btn-ghost' : 'btn-primary';
+  imgActions.style.display = isImg ? 'flex' : 'none';
+  camActions.style.display = isImg ? 'none' : 'flex';
+  video.style.display = 'none';
+  preview.style.display = currentFile && isImg ? 'block' : 'none';
+  placeholder.style.display = (!currentFile && isImg) ? 'block' : 'none';
+}
+
+function onDrop(e){ e.preventDefault(); drop.classList.remove('active'); if(e.dataTransfer.files[0]) onFile(e.dataTransfer.files[0]); }
+function onFile(f){ if(!f) return; currentFile = f; preview.src = URL.createObjectURL(f); preview.style.display='block'; placeholder.style.display='none'; btnRun.disabled = false; }
+
+async function runImage(){
+  if(!currentFile) return;
+  loading.classList.add('show'); btnRun.disabled = true;
+  const fd = new FormData(); fd.append('file', currentFile);
+  const res = await fetch('/api/recognize', {method:'POST', body:fd}).then(r=>r.json());
+  loading.classList.remove('show'); btnRun.disabled = false;
+  if(res.image) preview.src = res.image;
+  renderResult(res.plate || 'KHÔNG RÕ', res.confidence, res.latency_ms, res.vehicle_type);
+  loadHistory();
+}
+
+async function startCam(){
+  btnStart.disabled = true; btnStop.disabled = false;
+  stream = await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment',width:960,height:540}, audio:false});
+  video.srcObject = stream; video.style.display = 'block'; preview.style.display = 'none'; placeholder.style.display = 'none';
+  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+  ws = new WebSocket(`${proto}://${location.host}/ws/stream`);
+  ws.onmessage = (ev)=>{
+    const d = JSON.parse(ev.data);
+    renderResult(d.matched ? d.matched.plate : plateText.textContent, d.matched ? d.matched.confidence : confText.textContent.replace('%',''), d.latency_ms, d.vehicle_type);
+    if(d.matched) loadHistory();
+  };
+  const canvas = document.createElement('canvas');
+  timer = setInterval(()=>{
+    if(!ws || ws.readyState !== 1 || video.readyState < 2) return;
+    canvas.width = 640; canvas.height = 360;
+    canvas.getContext('2d').drawImage(video, 0, 0, 640, 360);
+    canvas.toBlob(b => b && ws.send(b), 'image/jpeg', 0.65);
+  }, 120);
+}
+
+function stopCam(){
+  clearInterval(timer); timer = null;
+  if(ws){ ws.close(); ws = null; }
+  if(stream){ stream.getTracks().forEach(t=>t.stop()); stream = null; }
+  btnStart.disabled = false; btnStop.disabled = true;
+}
+
+function renderResult(plate, conf, ms, veh){
+  plateText.textContent = plate || '---';
+  confText.textContent = `${Number(conf||0).toFixed(1)}%`;
+  msText.textContent = `${ms||0} ms`;
+  vehText.textContent = veh || '---';
+}
+
+function copyPlate(){ navigator.clipboard?.writeText(plateText.textContent); }
+
+async function loadHistory(){
+  const rows = await fetch('/api/history').then(r=>r.json());
+  histBody.innerHTML = rows.map(r=>`
+    <tr>
+      <td><img class="thumb" src="${r.crop_url}" alt="biển" /></td>
+      <td class="mono">${r.plate}</td>
+      <td>${r.vehicle_type}</td>
+      <td>${Number(r.confidence).toFixed(1)}%</td>
+      <td><button class="btn-del" onclick="delItem('${r.id}')">Xóa</button></td>
+    </tr>
+  `).join('');
+}
+
+async function delItem(id){ await fetch(`/api/history/${id}`, {method:'DELETE'}); loadHistory(); }
+loadHistory();
+</script>
+</body>
+</html>
+"""
+
+
+@app.get("/")
+def index():
+    return HTMLResponse(HTML_PAGE)
